@@ -111,19 +111,26 @@ Ask the user for a short name, then:
 scripts/setup-tv.sh alias <tv-ip>[:<port>] --name <tv-alias> --ssh-key ~/.ssh/<key>.pub
 ```
 
-The alias always uses the TV's **Tailscale address** (100.x), so it works at home and away. The
-script reads it over adb; if adb isn't reachable, pass it with `--ip <tailscale-ip>` (from
-`tailscale status`, or printed by `verify`). It refuses any address that isn't a 100.x one. It
-writes to `~/.zshrc` (or `~/.bashrc` for bash; `--rc FILE` for another file), backs the file up
+The alias always goes over **Tailscale**, so it works at home and away:
+
+- default: the TV's Tailscale address (100.x), read over adb, or given with `--ip <tailscale-ip>`
+  (from `tailscale status`, or printed by `verify`). Anything that isn't a 100.x address is
+  refused.
+- `--magicdns`: the TV's MagicDNS name `<tv-name>.<tailnet>.ts.net` instead, looked up with the
+  Tailscale CLI on this computer. Keeps working if the TV's address changes; needs MagicDNS on in
+  the tailnet (the script checks). Or give the name directly with `--host <tv-name>.<tailnet>.ts.net`.
+
+It writes to `~/.zshrc` (or `~/.bashrc` for bash; `--rc FILE` for another file), backs the file up
 first, tags its line with `# androidtv-tailscale-setup` so running it again replaces that line
 instead of adding a second one, refuses a name the user already uses for their own alias, and
-tests SSH over Tailscale. Then the user runs `source ~/.zshrc` (or opens a new terminal), and
+tests SSH through it. Then the user runs `source ~/.zshrc` (or opens a new terminal), and
 `<tv-alias>` opens a shell; `<tv-alias> 'uptime'` runs one command.
 
 The line it writes:
 
 ```bash
 alias <tv-alias>='ssh -p 8022 -i ~/.ssh/<key> -o IdentitiesOnly=yes termux@<tailscale-ip>'  # androidtv-tailscale-setup
+alias <tv-alias>='ssh -p 8022 -i ~/.ssh/<key> -o IdentitiesOnly=yes termux@<tv-name>.<tailnet>.ts.net'  # with --magicdns
 ```
 
 If you write an alias by hand with an option containing square brackets, such as
@@ -154,7 +161,7 @@ shell tools need permissions an app can't be granted.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `can't reach <tv-ip> over adb` / `Connection refused` | Network debugging is off (reboots turn it off), or the box uses Wireless debugging | Turn it on again on the TV; for Wireless debugging pair once with `adb pair`. To keep it on across reboots: `keep-adb` (step 5) |
-| Wireless debugging is on but the script still can't find it | The TV's network advertisement of its port is patchy | Pass the address and port shown on the TV's Wireless debugging screen: `<tv-ip>:<port>` |
+| Wireless debugging is on but the script still can't find it | The TV's network advertisement of its port is patchy | The script remembers the last port that worked for each TV (`~/.cache/androidtv-tailscale-setup/adb-ports`) and tries it; after a reboot the port changes, so pass the address and port shown on the TV's Wireless debugging screen once: `<tv-ip>:<port>` |
 | `failed to authenticate` / `unauthorized` | "Allow debugging?" not accepted | Accept it on the TV with **Always allow**; disconnecting and reconnecting brings it back |
 | `INSTALL_FAILED_VERIFICATION_FAILURE` | Google Play Protect is checking the sideloaded app | Accept **Install anyway / Allow** on the TV; the script retries |
 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `SHARED_USER_INCOMPATIBLE` | A Termux or Termux:Boot from the Play Store / F-Droid is already installed; the two apps share a user id and must come from the same source | With the user's OK (it deletes Termux's data), re-run with `--replace-termux` |

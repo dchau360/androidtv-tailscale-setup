@@ -40,9 +40,11 @@ Tailscale).
 5. Add an SSH alias that uses the TV's Tailscale address (works at home and away):
 
    ```bash
-   scripts/setup-tv.sh alias <tv-ip> --name <tv-alias> --ssh-key ~/.ssh/<key>.pub
+   scripts/setup-tv.sh alias <tv-ip> --name <tv-alias> --ssh-key ~/.ssh/<key>.pub [--magicdns]
    source ~/.zshrc && <tv-alias>
    ```
+
+   `--magicdns` uses the TV's `<tv-name>.<tailnet>.ts.net` name instead of its 100.x address.
 
    See [troubleshooting](AGENTS.md#troubleshooting) if something doesn't come back.
 

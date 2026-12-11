@@ -6,7 +6,7 @@
 #   scripts/setup-tv.sh autostart <tv-ip[:port]>      # re-apply "Tailscale at boot" on its own
 #   scripts/setup-tv.sh verify    <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--reboot]
 #   scripts/setup-tv.sh keep-adb  <tv-ip[:port]> [--apk FILE]  # optional: Wireless debugging back on at boot
-#   scripts/setup-tv.sh alias     <tv-ip[:port]> --name NAME --ssh-key ~/.ssh/<key>.pub [--ip <tailscale-ip>] [--rc FILE]
+#   scripts/setup-tv.sh alias     <tv-ip[:port]> --name NAME --ssh-key ~/.ssh/<key>.pub [--magicdns] [--ip <tailscale-ip> | --host <name>.<tailnet>.ts.net] [--rc FILE]
 #
 # install does Tailscale first (install, sign-in, start at boot), then Termux + sshd.
 #
@@ -26,7 +26,7 @@ say() { printf '\n== %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 CMD="${1:-}"; [ -n "$CMD" ] || usage; shift
-TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0; KEEPER_APK=""; ALIAS_NAME=""; TS_IP=""; RC=""
+TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0; KEEPER_APK=""; ALIAS_NAME=""; TS_IP=""; RC=""; MAGICDNS=0; TS_HOST=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --ssh-key) [ $# -ge 2 ] || usage; SSH_KEY="$2"; shift ;;
@@ -38,6 +38,8 @@ while [ $# -gt 0 ]; do
     --name) [ $# -ge 2 ] || usage; ALIAS_NAME="$2"; shift ;;
     --ip) [ $# -ge 2 ] || usage; TS_IP="$2"; shift ;;
     --rc) [ $# -ge 2 ] || usage; RC="$2"; shift ;;
+    --magicdns) MAGICDNS=1 ;;
+    --host) [ $# -ge 2 ] || usage; TS_HOST="${2%.}"; MAGICDNS=1; shift ;;
     -h|--help) usage ;;
     -*) die "unknown option $1" ;;
     *) [ -z "$TV" ] || usage; TV="$1" ;;
@@ -78,17 +80,32 @@ try_connect() {  # $1 = host:port; waits for the "Allow debugging?" prompt to be
   return 1
 }
 
+# Last wireless-debugging port that worked per TV: the TV's network advertisement of its port is
+# patchy, while the port itself stays the same until the next reboot.
+PORTS_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/androidtv-tailscale-setup/adb-ports"
+saved_port() { [ -f "$PORTS_FILE" ] && awk -v h="$HOST" '$1==h {print $2}' "$PORTS_FILE" | tail -1; }
+save_port() {
+  local port="${1##*:}"
+  [[ "$1" == "$HOST:"* ]] && [ "$port" != 5555 ] || return 0
+  mkdir -p "$(dirname "$PORTS_FILE")"
+  { [ -f "$PORTS_FILE" ] && awk -v h="$HOST" '$1!=h' "$PORTS_FILE"; echo "$HOST $port"; } > "$PORTS_FILE.tmp"
+  mv "$PORTS_FILE.tmp" "$PORTS_FILE"
+}
+
 connect() {
   local p
-  if [[ "$TV" == *:* ]]; then try_connect "$TV" && { echo "adb: connected to $DEV"; return; }
+  if [[ "$TV" == *:* ]]; then try_connect "$TV" && { save_port "$TV"; echo "adb: connected to $DEV"; return; }
   else
     try_connect "$HOST:5555" && { echo "adb: connected to $DEV"; return; }
     p="$(mdns_port)"
-    [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV (wireless debugging)"; return; }
+    [ -n "$p" ] && try_connect "$p" && { save_port "$p"; echo "adb: connected to $DEV (wireless debugging)"; return; }
+    p="$(saved_port)"
+    [ -n "$p" ] && nc -z -w 3 "$HOST" "$p" 2>/dev/null && try_connect "$HOST:$p" \
+      && { echo "adb: connected to $DEV (wireless debugging, last known port)"; return; }
   fi
   adb kill-server >/dev/null 2>&1 || true; adb start-server >/dev/null 2>&1 || true
   local i; for i in 1 2 3 4 5 6; do p="$(mdns_port)"; [ -n "$p" ] && break; sleep 2; done  # discovery restarts
-  [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV"; return; }
+  [ -n "$p" ] && try_connect "$p" && { save_port "$p"; echo "adb: connected to $DEV"; return; }
   die "can't reach $TV over adb. On the TV turn on Developer options → Network debugging (or
 Wireless debugging; pair once with: adb pair $HOST:<pairing-port>) and keep it on this network.
 With Wireless debugging on, the TV's screen shows its address and port: pass both as <tv-ip>:<port>
@@ -342,21 +359,51 @@ cmd_keep_adb() {
   echo "Note: it can only come back on a Wi-Fi network the TV trusts (\"Always allow on this network\")."
 }
 
+ts_cli() {
+  if command -v tailscale >/dev/null; then echo tailscale
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then echo /Applications/Tailscale.app/Contents/MacOS/Tailscale
+  fi
+}
+
 # --- alias (SSH shortcut over Tailscale in the shell's rc file) --------------------------------
 ALIAS_MARK="# androidtv-tailscale-setup"
 
 cmd_alias() {
   [ -n "$SSH_KEY" ] || die "--ssh-key ~/.ssh/<key>.pub is required"
   [[ "$ALIAS_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "--name NAME is required (letters, digits, _ or -)"
-  local ip="$TS_IP"
-  if [ -z "$ip" ]; then
-    (connect >/dev/null 2>&1) || die "can't reach the TV over adb to read its Tailscale address.
-Pass it instead: --ip <tailscale-ip> (find it with 'tailscale status')."
-    connect >/dev/null 2>&1
-    ip="$(ts_ip || true)"
-    [ -n "$ip" ] || die "Tailscale isn't connected on the TV (no 100.x address). Sign in on the TV, or pass --ip."
+  # Target: the TV's Tailscale 100.x address, or with --magicdns its <name>.<tailnet>.ts.net name
+  # (keeps working if the address changes; needs MagicDNS on in the tailnet).
+  local target="" ip="$TS_IP"
+  if [ -n "$TS_HOST" ]; then
+    [[ "$TS_HOST" =~ ^[A-Za-z0-9-]+\.[A-Za-z0-9.-]+\.ts\.net$ ]] || die "not a MagicDNS name (<name>.<tailnet>.ts.net): $TS_HOST"
+    target="$TS_HOST"
+  else
+    if [ -z "$ip" ]; then
+      (connect >/dev/null 2>&1) || die "can't reach the TV over adb to read its Tailscale address.
+Pass it instead: --ip <tailscale-ip> (or --host <name>.<tailnet>.ts.net); see 'tailscale status'."
+      connect >/dev/null 2>&1
+      ip="$(ts_ip || true)"
+      [ -n "$ip" ] || die "Tailscale isn't connected on the TV (no 100.x address). Sign in on the TV, or pass --ip."
+    fi
+    [[ "$ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a Tailscale IPv4 address: $ip"
+    target="$ip"
+    if [ "$MAGICDNS" = 1 ]; then
+      local cli; cli="$(ts_cli)"
+      [ -n "$cli" ] || die "--magicdns needs the Tailscale CLI on this computer to look up the TV's name.
+Pass the name instead: --host <name>.<tailnet>.ts.net"
+      target="$("$cli" status --json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin); ip = sys.argv[1]
+if not (d.get("CurrentTailnet") or {}).get("MagicDNSEnabled"):
+    sys.exit("MagicDNS is off in this tailnet: turn it on in the admin console (DNS page), or leave out --magicdns.")
+for p in (d.get("Peer") or {}).values():
+    if ip in (p.get("TailscaleIPs") or []):
+        print(p["DNSName"].rstrip(".")); break
+else:
+    sys.exit("no device with address " + ip + " in tailscale status")
+' "$ip")" || die "MagicDNS name lookup failed (see above)"
+    fi
   fi
-  [[ "$ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a Tailscale IPv4 address: $ip"
 
   local rc="$RC"
   if [ -z "$rc" ]; then
@@ -368,7 +415,7 @@ Pass it instead: --ip <tailscale-ip> (find it with 'tailscale status')."
     die "$rc already has an alias '$ALIAS_NAME' that this script didn't add. Pick another --name, or remove it first."
   fi
 
-  local line="alias $ALIAS_NAME='ssh -p 8022 -i $SSH_PRIV -o IdentitiesOnly=yes termux@$ip'  $ALIAS_MARK"
+  local line="alias $ALIAS_NAME='ssh -p 8022 -i $SSH_PRIV -o IdentitiesOnly=yes termux@$target'  $ALIAS_MARK"
   local backup; backup="$rc.bak-$(date +%Y%m%d%H%M%S)"
   cp "$rc" "$backup"
   local tmp; tmp="$(mktemp)"
@@ -380,7 +427,7 @@ Pass it instead: --ip <tailscale-ip> (find it with 'tailscale status')."
   echo "  $line"
 
   ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
-    -o ConnectTimeout=15 "termux@$ip" true 2>/dev/null \
+    -o ConnectTimeout=15 "termux@$target" true 2>/dev/null \
     && echo "Tested: SSH over Tailscale works. Run 'source $rc' (or open a new terminal), then: $ALIAS_NAME" \
     || echo "WARNING: couldn't log in over Tailscale just now; the alias is saved anyway." >&2
 }
