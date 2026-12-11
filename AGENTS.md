@@ -105,16 +105,30 @@ and says so: find it with `tailscale status` on the computer (macOS app:
 
 ### 4. SSH alias (ask before editing the user's shell config)
 
-Add to `~/.zshrc` (or `~/.bashrc`), with the Tailscale IP (works with or without MagicDNS;
-`<tv-name>.<tailnet>.ts.net` also works when MagicDNS is on):
+Ask the user for a short name, then:
 
 ```bash
-alias <tv-alias>='ssh -p 8022 -i ~/.ssh/<key> -o IdentitiesOnly=yes termux@<tailscale-ip>'
+scripts/setup-tv.sh alias <tv-ip>[:<port>] --name <tv-alias> --ssh-key ~/.ssh/<key>.pub
 ```
 
-If an option contains square brackets, such as `-o "HostKeyAlias=[<lan-ip>]:8022"` to reuse a
-host key first saved under the LAN address, quote it: zsh otherwise treats the brackets as a file
-pattern (`no matches found`). Back up the file before editing, then `source ~/.zshrc`.
+The alias always uses the TV's **Tailscale address** (100.x), so it works at home and away. The
+script reads it over adb; if adb isn't reachable, pass it with `--ip <tailscale-ip>` (from
+`tailscale status`, or printed by `verify`). It refuses any address that isn't a 100.x one. It
+writes to `~/.zshrc` (or `~/.bashrc` for bash; `--rc FILE` for another file), backs the file up
+first, tags its line with `# androidtv-tailscale-setup` so running it again replaces that line
+instead of adding a second one, refuses a name the user already uses for their own alias, and
+tests SSH over Tailscale. Then the user runs `source ~/.zshrc` (or opens a new terminal), and
+`<tv-alias>` opens a shell; `<tv-alias> 'uptime'` runs one command.
+
+The line it writes:
+
+```bash
+alias <tv-alias>='ssh -p 8022 -i ~/.ssh/<key> -o IdentitiesOnly=yes termux@<tailscale-ip>'  # androidtv-tailscale-setup
+```
+
+If you write an alias by hand with an option containing square brackets, such as
+`-o "HostKeyAlias=[<lan-ip>]:8022"`, quote it: zsh otherwise treats the brackets as a file pattern
+(`no matches found`).
 
 ### 5. Optional: keep Wireless debugging on after reboots (ask first)
 

@@ -37,9 +37,14 @@ Tailscale).
    scripts/setup-tv.sh verify <tv-ip> --ssh-key ~/.ssh/<key>.pub --reboot
    ```
 
-5. Connect: `ssh -p 8022 -i ~/.ssh/<key> termux@<tailscale-ip>`. See
-   [AGENTS.md](AGENTS.md#4-ssh-alias-ask-before-editing-the-users-shell-config) for a shell alias
-   and [troubleshooting](AGENTS.md#troubleshooting).
+5. Add an SSH alias that uses the TV's Tailscale address (works at home and away):
+
+   ```bash
+   scripts/setup-tv.sh alias <tv-ip> --name <tv-alias> --ssh-key ~/.ssh/<key>.pub
+   source ~/.zshrc && <tv-alias>
+   ```
+
+   See [troubleshooting](AGENTS.md#troubleshooting) if something doesn't come back.
 
 **Optional — adb after reboots:** TVs with Android 11+ *Wireless debugging* (random port, e.g.
 Chromecast with Google TV) switch it off at every reboot. `scripts/setup-tv.sh keep-adb <tv-ip>`

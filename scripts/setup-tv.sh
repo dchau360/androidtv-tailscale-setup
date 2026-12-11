@@ -6,6 +6,7 @@
 #   scripts/setup-tv.sh autostart <tv-ip[:port]>      # re-apply "Tailscale at boot" on its own
 #   scripts/setup-tv.sh verify    <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--reboot]
 #   scripts/setup-tv.sh keep-adb  <tv-ip[:port]> [--apk FILE]  # optional: Wireless debugging back on at boot
+#   scripts/setup-tv.sh alias     <tv-ip[:port]> --name NAME --ssh-key ~/.ssh/<key>.pub [--ip <tailscale-ip>] [--rc FILE]
 #
 # install does Tailscale first (install, sign-in, start at boot), then Termux + sshd.
 #
@@ -20,12 +21,12 @@ PKG_BOOT=com.termux.boot
 PKG_TS=com.tailscale.ipn
 PKG_KEEPER=io.github.androidtvsetup.adbwifi
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 CMD="${1:-}"; [ -n "$CMD" ] || usage; shift
-TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0; KEEPER_APK=""
+TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0; KEEPER_APK=""; ALIAS_NAME=""; TS_IP=""; RC=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --ssh-key) [ $# -ge 2 ] || usage; SSH_KEY="$2"; shift ;;
@@ -34,6 +35,9 @@ while [ $# -gt 0 ]; do
     --replace-termux) REPLACE=1 ;;
     --reboot) REBOOT=1 ;;
     --apk) [ $# -ge 2 ] || usage; KEEPER_APK="$2"; shift ;;
+    --name) [ $# -ge 2 ] || usage; ALIAS_NAME="$2"; shift ;;
+    --ip) [ $# -ge 2 ] || usage; TS_IP="$2"; shift ;;
+    --rc) [ $# -ge 2 ] || usage; RC="$2"; shift ;;
     -h|--help) usage ;;
     -*) die "unknown option $1" ;;
     *) [ -z "$TV" ] || usage; TV="$1" ;;
@@ -284,6 +288,8 @@ cmd_install() {
   esac
   say "Done. Check that everything comes back after a reboot with:"
   echo "  $0 verify $TV --ssh-key $SSH_KEY --reboot"
+  [ "$NO_TS" = 1 ] || { echo "Add an SSH alias using the TV's Tailscale address:"
+    echo "  $0 alias $TV --name <tv-alias> --ssh-key $SSH_KEY"; }
 }
 
 # --- autostart (Tailscale as always-on VPN) ------------------------------------------------------
@@ -336,6 +342,49 @@ cmd_keep_adb() {
   echo "Note: it can only come back on a Wi-Fi network the TV trusts (\"Always allow on this network\")."
 }
 
+# --- alias (SSH shortcut over Tailscale in the shell's rc file) --------------------------------
+ALIAS_MARK="# androidtv-tailscale-setup"
+
+cmd_alias() {
+  [ -n "$SSH_KEY" ] || die "--ssh-key ~/.ssh/<key>.pub is required"
+  [[ "$ALIAS_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "--name NAME is required (letters, digits, _ or -)"
+  local ip="$TS_IP"
+  if [ -z "$ip" ]; then
+    (connect >/dev/null 2>&1) || die "can't reach the TV over adb to read its Tailscale address.
+Pass it instead: --ip <tailscale-ip> (find it with 'tailscale status')."
+    connect >/dev/null 2>&1
+    ip="$(ts_ip || true)"
+    [ -n "$ip" ] || die "Tailscale isn't connected on the TV (no 100.x address). Sign in on the TV, or pass --ip."
+  fi
+  [[ "$ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "not a Tailscale IPv4 address: $ip"
+
+  local rc="$RC"
+  if [ -z "$rc" ]; then
+    case "$(basename "${SHELL:-zsh}")" in bash) rc="$HOME/.bashrc" ;; *) rc="$HOME/.zshrc" ;; esac
+  fi
+  touch "$rc"
+  # Same name already used by something this script didn't write: don't touch it.
+  if grep -E "^[[:space:]]*alias[[:space:]]+$ALIAS_NAME=" "$rc" | grep -vqF "$ALIAS_MARK"; then
+    die "$rc already has an alias '$ALIAS_NAME' that this script didn't add. Pick another --name, or remove it first."
+  fi
+
+  local line="alias $ALIAS_NAME='ssh -p 8022 -i $SSH_PRIV -o IdentitiesOnly=yes termux@$ip'  $ALIAS_MARK"
+  local backup; backup="$rc.bak-$(date +%Y%m%d%H%M%S)"
+  cp "$rc" "$backup"
+  local tmp; tmp="$(mktemp)"
+  # Drop an earlier line for this name written by this script, then append the new one.
+  grep -vE "^alias $ALIAS_NAME=.*$ALIAS_MARK\$" "$rc" > "$tmp" || true
+  printf '%s\n' "$line" >> "$tmp"
+  cat "$tmp" > "$rc"; rm -f "$tmp"
+  echo "Added to $rc (backup: $backup):"
+  echo "  $line"
+
+  ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+    -o ConnectTimeout=15 "termux@$ip" true 2>/dev/null \
+    && echo "Tested: SSH over Tailscale works. Run 'source $rc' (or open a new terminal), then: $ALIAS_NAME" \
+    || echo "WARNING: couldn't log in over Tailscale just now; the alias is saved anyway." >&2
+}
+
 # --- verify ---------------------------------------------------------------------------------------
 
 ts_ip() { A shell ip -4 -o addr 2>/dev/null | awk '$2 ~ /^tun/ && $4 ~ /^100\./ {sub(/\/.*/,"",$4); print $4; exit}'; }
@@ -385,8 +434,8 @@ cmd_verify() {
   done
   ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "termux@$ip" \
     'echo "Tailscale SSH OK"' || die "SSH over Tailscale failed (is Tailscale set to start at boot? run: $0 autostart $TV)"
-  echo "Tailscale address: $ip   (alias suggestion below)"
-  echo "  alias <tv-alias>='ssh -p 8022 -i $SSH_PRIV -o IdentitiesOnly=yes termux@$ip'"
+  echo "Tailscale address: $ip"
+  echo "Add an SSH alias for it:  $0 alias $TV --name <tv-alias> --ssh-key $SSH_KEY --ip $ip"
 }
 
 case "$CMD" in
@@ -394,5 +443,6 @@ case "$CMD" in
   autostart) cmd_autostart ;;
   verify) cmd_verify ;;
   keep-adb) cmd_keep_adb ;;
+  alias) cmd_alias ;;
   *) usage ;;
 esac
