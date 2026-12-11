@@ -41,5 +41,10 @@ Tailscale).
    [AGENTS.md](AGENTS.md#4-ssh-alias-ask-before-editing-the-users-shell-config) for a shell alias
    and [troubleshooting](AGENTS.md#troubleshooting).
 
+**Optional — adb after reboots:** TVs with Android 11+ *Wireless debugging* (random port, e.g.
+Chromecast with Google TV) switch it off at every reboot. `scripts/setup-tv.sh keep-adb <tv-ip>`
+installs a tiny helper app (`adb-wifi-keeper/`) that turns it back on at boot. Not needed on boxes
+whose Network debugging on port 5555 survives reboots.
+
 APKs are downloaded from the official GitHub releases of Termux and Termux:Boot and from
 pkgs.tailscale.com, and checked against their published SHA-256 sums.

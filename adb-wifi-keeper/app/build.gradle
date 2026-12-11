@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.github.androidtvsetup.adbwifi'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'io.github.androidtvsetup.adbwifi'
+        // Wireless debugging exists from Android 11.
+        minSdk 30
+        targetSdk 35
+        versionCode 1
+        versionName '1.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        // WRITE_SECURE_SETTINGS is granted over adb (pm grant), not at install.
+        disable 'ProtectedPermissions'
+    }
+}

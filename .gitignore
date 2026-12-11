@@ -2,3 +2,7 @@ apks/
 *.apk
 *.part
 .DS_Store
+adb-wifi-keeper/.gradle/
+adb-wifi-keeper/app/build/
+adb-wifi-keeper/build/
+adb-wifi-keeper/local.properties

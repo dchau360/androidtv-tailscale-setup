@@ -5,6 +5,7 @@
 #   scripts/setup-tv.sh install   <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--no-tailscale] [--replace-termux]
 #   scripts/setup-tv.sh autostart <tv-ip[:port]>      # re-apply "Tailscale at boot" on its own
 #   scripts/setup-tv.sh verify    <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--reboot]
+#   scripts/setup-tv.sh keep-adb  <tv-ip[:port]> [--apk FILE]  # optional: Wireless debugging back on at boot
 #
 # install does Tailscale first (install, sign-in, start at boot), then Termux + sshd.
 #
@@ -17,13 +18,14 @@ CACHE="$HERE/apks"
 PKG_TERMUX=com.termux
 PKG_BOOT=com.termux.boot
 PKG_TS=com.tailscale.ipn
+PKG_KEEPER=io.github.androidtvsetup.adbwifi
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 CMD="${1:-}"; [ -n "$CMD" ] || usage; shift
-TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0
+TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0; KEEPER_APK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --ssh-key) [ $# -ge 2 ] || usage; SSH_KEY="$2"; shift ;;
@@ -31,6 +33,7 @@ while [ $# -gt 0 ]; do
     --no-tailscale) NO_TS=1 ;;
     --replace-termux) REPLACE=1 ;;
     --reboot) REBOOT=1 ;;
+    --apk) [ $# -ge 2 ] || usage; KEEPER_APK="$2"; shift ;;
     -h|--help) usage ;;
     -*) die "unknown option $1" ;;
     *) [ -z "$TV" ] || usage; TV="$1" ;;
@@ -50,12 +53,16 @@ SHA256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum 
 # --- adb connection ------------------------------------------------------------------------------
 DEV=""
 state() { adb devices | awk -v d="$1" '$1==d {print $2}'; }
-mdns_port() { adb mdns services 2>/dev/null | awk -v h="$HOST" '$0 ~ h":" && /_adb-tls-connect/ {print $NF}' | tail -1; }
+mdns_port() { adb mdns services 2>/dev/null | awk -v h="$HOST" 'index($NF, h":") == 1 && /_adb-tls-connect/ {print $NF}' | tail -1; }
+# adb may list a wireless-debugging device under its service name instead of host:port.
+mdns_serial() { adb mdns services 2>/dev/null | awk -v h="$HOST" 'index($NF, h":") == 1 && /_adb-tls-connect/ {print $1"."$2}' | tail -1; }
 
 try_connect() {  # $1 = host:port; waits for the "Allow debugging?" prompt to be accepted
   local d="$1" i
   adb connect "$d" >/dev/null 2>&1 || true
   [ "$(state "$d")" = device ] && { DEV="$d"; return 0; }
+  local alt; alt="$(mdns_serial)"
+  [ -n "$alt" ] && [ "$(state "$alt")" = device ] && { DEV="$alt"; return 0; }
   if [ "$(state "$d")" = unauthorized ]; then
     echo "On the TV: accept \"Allow debugging?\" and choose Always allow from this computer." >&2
     for i in $(seq 1 24); do
@@ -76,9 +83,12 @@ connect() {
     [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV (wireless debugging)"; return; }
   fi
   adb kill-server >/dev/null 2>&1 || true; adb start-server >/dev/null 2>&1 || true
-  p="$(mdns_port)"; [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV"; return; }
+  local i; for i in 1 2 3 4 5 6; do p="$(mdns_port)"; [ -n "$p" ] && break; sleep 2; done  # discovery restarts
+  [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV"; return; }
   die "can't reach $TV over adb. On the TV turn on Developer options → Network debugging (or
-Wireless debugging; pair once with: adb pair $HOST:<pairing-port>) and keep it on this network."
+Wireless debugging; pair once with: adb pair $HOST:<pairing-port>) and keep it on this network.
+With Wireless debugging on, the TV's screen shows its address and port: pass both as <tv-ip>:<port>
+(the network lookup of that port is sometimes empty)."
 }
 
 # Wireless debugging drops the connection now and then (and may change port): reconnect.
@@ -266,6 +276,12 @@ cmd_install() {
   ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
     "termux@$HOST" 'echo "SSH OK as $(whoami)"' 2>/dev/null || echo "WARNING: SSH test over the LAN failed" >&2
 
+  case "$DEV" in *:5555) ;; *)
+    echo
+    echo "This TV uses Wireless debugging, which Android turns off at every reboot. Optional, to keep"
+    echo "adb available after reboots (adb then stays on for computers you've paired):"
+    echo "  $0 keep-adb $TV" ;;
+  esac
   say "Done. Check that everything comes back after a reboot with:"
   echo "  $0 verify $TV --ssh-key $SSH_KEY --reboot"
 }
@@ -276,6 +292,48 @@ cmd_autostart() {
   has_pkg $PKG_TS || die "Tailscale is not installed on the TV"
   ts_autostart
   ts_connected && echo "Tailscale is connected now." || echo "Tailscale isn't connected: open it on the TV and sign in." >&2
+}
+
+# --- keep-adb (optional helper app) --------------------------------------------------------------
+# Android 11+ Wireless debugging listens on a random port and is switched off at every reboot.
+# adb-wifi-keeper/ is a tiny app with no UI that turns it back on after boot.
+build_keeper() {
+  local proj="$HERE/adb-wifi-keeper" jh sdk
+  jh="${JAVA_HOME:-}"
+  [ -n "$jh" ] || for c in /opt/homebrew/opt/openjdk@17 /usr/local/opt/openjdk@17 /usr/lib/jvm/java-17-openjdk*; do [ -x "$c/bin/java" ] && { jh="$c"; break; }; done
+  sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  [ -n "$sdk" ] || for c in "$HOME/Library/Android/sdk" /opt/homebrew/share/android-commandlinetools "$HOME/Android/Sdk"; do [ -d "$c/platforms" ] && { sdk="$c"; break; }; done
+  [ -n "$jh" ] && [ -n "$sdk" ] || die "building the helper needs JDK 17 and the Android SDK (platform 35)
+(brew install openjdk@17 android-commandlinetools; sdkmanager 'platforms;android-35' 'build-tools;35.0.0'),
+or pass a built APK with --apk FILE."
+  echo "Building adb-wifi-keeper…" >&2
+  echo "sdk.dir=$sdk" > "$proj/local.properties"
+  (cd "$proj" && JAVA_HOME="$jh" ANDROID_HOME="$sdk" ./gradlew -q assembleDebug) >&2
+  echo "$proj/app/build/outputs/apk/debug/app-debug.apk"
+}
+
+cmd_keep_adb() {
+  connect
+  case "$DEV" in
+    *:5555) echo "Connected on port 5555 (Network debugging): that setting usually survives reboots on this"
+            echo "box, so the helper isn't needed. Install it anyway with: $0 keep-adb <tv-ip>:<wireless-port>"
+            return ;;
+  esac
+  local sdk; sdk="$(A shell getprop ro.build.version.sdk | tr -d '\r')"
+  [ "$sdk" -ge 30 ] 2>/dev/null || die "Wireless debugging needs Android 11 (SDK 30) or later; this TV is SDK $sdk."
+  local apk="$KEEPER_APK"; [ -n "$apk" ] || apk="$(build_keeper)"
+  [ -f "$apk" ] || die "APK not found: $apk"
+  install_apk $PKG_KEEPER "$apk"
+  # Lets it change the Wireless debugging setting. Only adb can grant this.
+  A shell pm grant $PKG_KEEPER android.permission.WRITE_SECURE_SETTINGS
+  A shell dumpsys deviceidle whitelist +$PKG_KEEPER >/dev/null
+  # Opening it once takes it out of the "stopped" state, so it receives the boot broadcast.
+  A shell am start -n $PKG_KEEPER/.MainActivity >/dev/null
+  sleep 2
+  A shell logcat -d -s AdbWifiKeeper 2>/dev/null | grep -q 'scheduled: ok' \
+    && echo "adb-wifi-keeper installed: Wireless debugging will turn itself back on after each reboot." \
+    || echo "WARNING: the helper didn't report in; check: adb shell logcat -s AdbWifiKeeper" >&2
+  echo "Note: it can only come back on a Wi-Fi network the TV trusts (\"Always allow on this network\")."
 }
 
 # --- verify ---------------------------------------------------------------------------------------
@@ -335,5 +393,6 @@ case "$CMD" in
   install) cmd_install ;;
   autostart) cmd_autostart ;;
   verify) cmd_verify ;;
+  keep-adb) cmd_keep_adb ;;
   *) usage ;;
 esac

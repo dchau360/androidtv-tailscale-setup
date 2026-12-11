@@ -116,11 +116,31 @@ If an option contains square brackets, such as `-o "HostKeyAlias=[<lan-ip>]:8022
 host key first saved under the LAN address, quote it: zsh otherwise treats the brackets as a file
 pattern (`no matches found`). Back up the file before editing, then `source ~/.zshrc`.
 
+### 5. Optional: keep Wireless debugging on after reboots (ask first)
+
+Only for TVs using Android 11+ **Wireless debugging** (random port, switched off by every reboot),
+such as Chromecast with Google TV. Boxes with **Network debugging** on fixed port 5555 that stays
+on across reboots (e.g. NVIDIA Shield) don't need it. `install` mentions it when it applies.
+
+```bash
+scripts/setup-tv.sh keep-adb <tv-ip>[:<port>]      # add --apk FILE to use an already-built APK
+```
+
+It builds `adb-wifi-keeper/` (needs JDK 17 and Android SDK platform 35), installs it, grants it
+`WRITE_SECURE_SETTINGS` over adb and opens it once (Android sends no boot broadcast to an app that
+was never opened). The app has no UI: at each boot it waits for the network, turns Wireless
+debugging on (`Settings.Global adb_wifi_enabled`) and retries if Android switches it off again.
+Check it with `adb shell logcat -s AdbWifiKeeper`. Tell the user the trade-off: adb then stays on
+for computers they've paired, and it only comes back on a Wi-Fi network the TV trusts (**Always
+allow on this network**). Termux can't do this itself: on Android 14 the `settings` and `content`
+shell tools need permissions an app can't be granted.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `can't reach <tv-ip> over adb` / `Connection refused` | Network debugging is off (reboots turn it off), or the box uses Wireless debugging | Turn it on again on the TV; for Wireless debugging pair once with `adb pair` |
+| `can't reach <tv-ip> over adb` / `Connection refused` | Network debugging is off (reboots turn it off), or the box uses Wireless debugging | Turn it on again on the TV; for Wireless debugging pair once with `adb pair`. To keep it on across reboots: `keep-adb` (step 5) |
+| Wireless debugging is on but the script still can't find it | The TV's network advertisement of its port is patchy | Pass the address and port shown on the TV's Wireless debugging screen: `<tv-ip>:<port>` |
 | `failed to authenticate` / `unauthorized` | "Allow debugging?" not accepted | Accept it on the TV with **Always allow**; disconnecting and reconnecting brings it back |
 | `INSTALL_FAILED_VERIFICATION_FAILURE` | Google Play Protect is checking the sideloaded app | Accept **Install anyway / Allow** on the TV; the script retries |
 | `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `SHARED_USER_INCOMPATIBLE` | A Termux or Termux:Boot from the Play Store / F-Droid is already installed; the two apps share a user id and must come from the same source | With the user's OK (it deletes Termux's data), re-run with `--replace-termux` |
@@ -135,4 +155,5 @@ pattern (`no matches found`). Back up the file before editing, then `source ~/.z
 
 - `scripts/setup-tv.sh` — runs on the computer: `install` (Tailscale first, then Termux + SSH), `autostart`, `verify`.
 - `scripts/termux-ssh-setup.sh` — runs inside Termux on the TV (pushed by `install`).
+- `adb-wifi-keeper/` — optional helper app (Android, Java) that turns Wireless debugging back on after boot.
 - `apks/` — download cache (git-ignored).
