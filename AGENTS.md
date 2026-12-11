@@ -187,6 +187,11 @@ The same script works on a phone (tested on a OnePlus with Android 15). Differen
 - **Wireless debugging on a network:** the first time `keep-adb` turns it on after a reboot,
   Android asks to allow it on the current Wi-Fi. Tick **Always allow on this network**, or it
   asks after every reboot and stays off until answered.
+- **Rooted phones:** check `adb shell getprop persist.adb.tcp.port`. If it's `5555` (it can be set
+  as root: `su -c 'setprop persist.adb.tcp.port 5555'`), adb listens on port 5555 after every
+  reboot, about 30 s after boot and before the first unlock, as long as USB debugging stays on.
+  Then `keep-adb` isn't needed: connect with `<phone-ip>` (the script tries 5555 first). The first
+  connection on 5555 shows the separate "Allow USB debugging?" prompt; tick **Always allow**.
 - `keep-adb` works on a phone too (it only brings adb back on Wi-Fi networks the phone trusts). On
   OnePlus / Oppo / Realme the permission grant needs Developer options → **Disable permission
   monitoring** (Xiaomi: **USB debugging (Security settings)**) turned on first; it can be turned
