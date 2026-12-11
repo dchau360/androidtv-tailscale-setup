@@ -372,7 +372,13 @@ cmd_keep_adb() {
   [ -f "$apk" ] || die "APK not found: $apk"
   install_apk $PKG_KEEPER "$apk"
   # Lets it change the Wireless debugging setting. Only adb can grant this.
-  A shell pm grant $PKG_KEEPER android.permission.WRITE_SECURE_SETTINGS
+  if ! A shell pm grant $PKG_KEEPER android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1; then
+    die "the device refused to let adb grant the helper its permission (OnePlus / Oppo / Realme and
+Xiaomi phones block this by default). Turn on, in Developer options:
+  - OnePlus / Oppo / Realme: Disable permission monitoring
+  - Xiaomi: USB debugging (Security settings)
+then run this again. You can switch it back off afterwards; the grant stays."
+  fi
   A shell dumpsys deviceidle whitelist +$PKG_KEEPER >/dev/null
   # Opening it once takes it out of the "stopped" state, so it receives the boot broadcast.
   A shell am start -n $PKG_KEEPER/.MainActivity >/dev/null
@@ -380,7 +386,7 @@ cmd_keep_adb() {
   A shell logcat -d -s AdbWifiKeeper 2>/dev/null | grep -q 'scheduled: ok' \
     && echo "adb-wifi-keeper installed: Wireless debugging will turn itself back on after each reboot." \
     || echo "WARNING: the helper didn't report in; check: adb shell logcat -s AdbWifiKeeper" >&2
-  echo "Note: it can only come back on a Wi-Fi network the TV trusts (\"Always allow on this network\")."
+  echo "Note: it can only come back on a Wi-Fi network the device trusts (\"Always allow on this network\")."
 }
 
 ts_cli() {

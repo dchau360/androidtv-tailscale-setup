@@ -177,7 +177,10 @@ The same script works on a phone (tested on a OnePlus with Android 15). Differen
 - **Tailscale sign-in** happens in the phone's browser; the user taps **Get Started → Log in**.
 - **"Display over other apps":** OnePlus / Oppo / Realme and Xiaomi don't let adb set it. The
   script then opens that page on the phone and waits for the user to switch it on for Termux.
-- `keep-adb` isn't needed on a phone.
+- `keep-adb` works on a phone too (it only brings adb back on Wi-Fi networks the phone trusts). On
+  OnePlus / Oppo / Realme the permission grant needs Developer options → **Disable permission
+  monitoring** (Xiaomi: **USB debugging (Security settings)**) turned on first; it can be turned
+  off again afterwards. Point out the trade-off: a phone holds more personal data than a TV.
 
 ## Troubleshooting
 
