@@ -95,10 +95,11 @@ TV where Tailscale was installed some other way).
 scripts/setup-tv.sh verify <tv-ip> --ssh-key ~/.ssh/<key>.pub --reboot
 ```
 
-Reboots the TV, waits for sshd on the LAN, then reads the TV's Tailscale address over adb and
-logs in through it. **Network debugging on port 5555 is turned off by every reboot** on many
-boxes, and Wireless debugging may be too: then the script can't read the Tailscale address and
-says so. Find it with `tailscale status` on the computer instead (macOS app:
+Reads the TV's Tailscale address over adb first, reboots the TV, waits for sshd on the LAN, then
+waits for Tailscale to come up and logs in through it. The address is read before the reboot
+because **every reboot turns Network debugging (port 5555) off on many boxes**, and often Wireless
+debugging too. Without `--reboot`, when adb isn't reachable, the script can't read the address
+and says so: find it with `tailscale status` on the computer (macOS app:
 `/Applications/Tailscale.app/Contents/MacOS/Tailscale status`) and test
 `ssh -p 8022 -i ~/.ssh/<key> termux@<tailscale-ip> uptime`.
 

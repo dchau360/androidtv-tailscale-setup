@@ -280,11 +280,25 @@ cmd_autostart() {
 
 # --- verify ---------------------------------------------------------------------------------------
 
+ts_ip() { A shell ip -4 -o addr 2>/dev/null | awk '$2 ~ /^tun/ && $4 ~ /^100\./ {sub(/\/.*/,"",$4); print $4; exit}'; }
+
 cmd_verify() {
   [ -n "$SSH_KEY" ] || die "--ssh-key ~/.ssh/<key>.pub is required"
-  local i
+  local i ip="" has_ts=unknown
+  # Termux can't read network interfaces; adb can. Read the Tailscale address now, because a
+  # reboot usually turns Network / Wireless debugging off.
+  if [ "$REBOOT" = 1 ]; then connect; elif (connect >/dev/null 2>&1); then connect >/dev/null 2>&1; fi
+  if [ -n "$DEV" ]; then
+    if has_pkg $PKG_TS; then
+      has_ts=yes
+      for i in $(seq 1 6); do ip="$(ts_ip || true)"; [ -n "$ip" ] && break; sleep 5; done
+      [ -n "$ip" ] || echo "WARNING: Tailscale is installed but not connected on the TV." >&2
+    else
+      has_ts=no
+    fi
+  fi
+
   if [ "$REBOOT" = 1 ]; then
-    connect
     say "Rebooting the TV"
     A reboot >/dev/null 2>&1 || true
     sleep 20
@@ -298,30 +312,21 @@ cmd_verify() {
   ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "termux@$HOST" \
     'echo "LAN SSH OK — up $(uptime | sed "s/.*up *//; s/,.*//")"' || die "SSH over the LAN failed"
 
-  # Termux can't read network interfaces; adb can. ADB may be off after a reboot (Network
-  # debugging on port 5555 resets), so this step is best-effort.
-  local ip=""
-  if [ -n "$DEV" ] || (connect >/dev/null 2>&1); then
-    [ -n "$DEV" ] || connect >/dev/null 2>&1
-    has_pkg $PKG_TS || { echo "(Tailscale isn't installed on the TV: skipping the Tailscale check)"; return; }
-    for i in $(seq 1 24); do
-      ip="$(A shell ip -4 -o addr 2>/dev/null | awk '$2 ~ /^tun/ && $4 ~ /^100\./ {sub(/\/.*/,"",$4); print $4; exit}')"
-      [ -n "$ip" ] && break; sleep 5
-    done
-  fi
+  if [ "$has_ts" = no ]; then echo "(Tailscale isn't installed on the TV: skipping the Tailscale check)"; return; fi
   if [ -z "$ip" ]; then
-    echo "Couldn't read the TV's Tailscale address over adb (Network debugging is off after a reboot,"
-    echo "or Tailscale isn't up). Find it with 'tailscale status' and test:"
-    echo "  ssh -p 8022 -i $SSH_PRIV termux@<tailscale-ip> uptime"
+    echo "Couldn't read the TV's Tailscale address (adb unreachable, or Tailscale not connected)."
+    echo "Find it with 'tailscale status' and test:  ssh -p 8022 -i $SSH_PRIV termux@<tailscale-ip> uptime"
     return
   fi
-  for i in $(seq 1 24); do
+  say "Waiting for SSH over Tailscale"
+  # After a reboot Tailscale (always-on VPN) needs a little longer than sshd to come up.
+  for i in $(seq 1 36); do
     ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
       -o ConnectTimeout=5 "termux@$ip" true 2>/dev/null && break
     sleep 5
   done
   ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "termux@$ip" \
-    'echo "Tailscale SSH OK"' || die "SSH over Tailscale failed"
+    'echo "Tailscale SSH OK"' || die "SSH over Tailscale failed (is Tailscale set to start at boot? run: $0 autostart $TV)"
   echo "Tailscale address: $ip   (alias suggestion below)"
   echo "  alias <tv-alias>='ssh -p 8022 -i $SSH_PRIV -o IdentitiesOnly=yes termux@$ip'"
 }
