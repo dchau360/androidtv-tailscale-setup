@@ -6,7 +6,8 @@ Make an Android TV / Google TV box reachable from anywhere:
   if it's down).
 - **Termux + sshd** on port 8022 (key login only), started at boot by **Termux:Boot**.
 
-Tested on Chromecast with Google TV (Android 14, 32-bit) and NVIDIA Shield (Android 11, 64-bit).
+Tested on Chromecast with Google TV (Android 14, 32-bit), NVIDIA Shield (Android 11, 64-bit) and
+a OnePlus phone (Android 15); see [Android phones](AGENTS.md#android-phones).
 
 ## With an AI agent
 

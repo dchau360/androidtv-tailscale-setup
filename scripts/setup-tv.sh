@@ -149,7 +149,7 @@ download_all() {
   local abi u s
   abi="$(A shell getprop ro.product.cpu.abilist | tr -d '\r' | cut -d, -f1)"
   case "$abi" in arm64-v8a|armeabi-v7a|x86_64|x86) ;; *) die "unexpected CPU type '$abi'";; esac
-  echo "TV CPU: $abi (Android $(A shell getprop ro.build.version.release | tr -d '\r'))"
+  echo "Device CPU: $abi (Android $(A shell getprop ro.build.version.release | tr -d '\r'))"
 
   u="$(gh_asset_url termux/termux-app "github-debug_${abi}\\.apk$")"
   s="$(gh_asset_url termux/termux-app 'github-debug_sha256sums$')"
@@ -209,10 +209,12 @@ ts_signin() {  # waits (up to 15 min) for the user to sign in on the TV
   if ts_connected; then echo "Tailscale is already signed in and connected."; return 0; fi
   A shell am start -n $PKG_TS/.MainActivity >/dev/null
   cat <<'EOF'
-Sign in to Tailscale on the TV now. The script presses Get Started / Log in for you; then either
+Sign in to Tailscale on the device now (keep its screen unlocked). On a TV the script presses
+Get Started / Log in for you; on a phone tap them yourself. Then either
   - scan the QR code on the TV with a phone that is signed in to your tailnet, or
-  - enter the code printed below under Machines → Add device in the Tailscale admin console,
-and accept the VPN connection prompt on the TV if one appears. Waiting for it to connect…
+  - enter the code printed below under Machines → Add device in the Tailscale admin console, or
+  - on a phone, finish the sign-in in its browser,
+and accept the VPN connection prompt if one appears. Waiting for it to connect…
 EOF
   local i ui code shown=""
   for i in $(seq 1 180); do
@@ -258,7 +260,23 @@ cmd_install() {
   A shell pm grant $PKG_TERMUX android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true
   A shell pm grant $PKG_TERMUX android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true
   # Android 10+ won't let Termux start from the background (boot) without "Display over other apps".
-  A shell appops set $PKG_TERMUX SYSTEM_ALERT_WINDOW allow
+  # Some phones (OnePlus / Oppo / Realme, Xiaomi) refuse to let adb change it: ask the user instead.
+  if ! A shell appops set $PKG_TERMUX SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1; then
+    echo "This device doesn't let adb allow \"Display over other apps\" for Termux, which it needs to start at boot."
+    echo "It's open on the device now: switch it ON for Termux. (Waiting up to 3 minutes; keep the screen unlocked.)"
+    A shell am start -a android.settings.action.MANAGE_OVERLAY_PERMISSION -d package:$PKG_TERMUX >/dev/null 2>&1 || true
+    local _w
+    for _w in $(seq 1 36); do
+      A shell appops get $PKG_TERMUX SYSTEM_ALERT_WINDOW 2>/dev/null | grep -q 'allow' && break
+      sleep 5
+    done
+    if A shell appops get $PKG_TERMUX SYSTEM_ALERT_WINDOW 2>/dev/null | grep -q 'allow'; then
+      echo "Display over other apps: allowed."
+    else
+      echo "WARNING: still not allowed. Without it sshd may not start at boot: Settings → Apps → Termux →" >&2
+      echo "Display over other apps. (OnePlus/Oppo: Developer options → Disable permission monitoring lets adb do it.)" >&2
+    fi
+  fi
   # Battery-optimization exemption: keeps Termux:Boot out of the "never used" standby bucket after
   # every reboot (where its boot job would wait until someone opens it) and keeps sshd alive.
   for p in $PKG_TERMUX $PKG_BOOT; do A shell dumpsys deviceidle whitelist +$p >/dev/null; done
@@ -274,11 +292,17 @@ cmd_install() {
 
   say "First launch of Termux:Boot and Termux"
   # Termux:Boot only receives the boot broadcast after it has been opened once.
+  # Termux unpacks its base system on first launch and then shows its welcome text. A Termux that
+  # was already used is ready at once (its open session may not show that text at all).
+  local fresh=0 i
+  never_launched() { A shell dumpsys package "$1" | grep -q "notLaunched=true"; }
+  never_launched $PKG_TERMUX && fresh=1
   A shell am start -n $PKG_BOOT/.BootActivity >/dev/null; sleep 3
   A shell am start -n $PKG_TERMUX/.app.TermuxActivity >/dev/null
-  local i
-  for i in $(seq 1 60); do ui_text | grep -q 'termux.dev' && break; sleep 3; done
-  sleep 2
+  if [ "$fresh" = 1 ]; then
+    for i in $(seq 1 60); do ui_text | grep -q 'termux.dev' && break; sleep 3; done
+  fi
+  sleep 3
 
   say "Running the SSH setup inside Termux (a few minutes)"
   A shell am start -n $PKG_TERMUX/.app.TermuxActivity >/dev/null
@@ -299,7 +323,7 @@ cmd_install() {
 
   case "$DEV" in *:5555) ;; *)
     echo
-    echo "This TV uses Wireless debugging, which Android turns off at every reboot. Optional, to keep"
+    echo "This device uses Wireless debugging, which Android turns off at every reboot. Optional, to keep"
     echo "adb available after reboots (adb then stays on for computers you've paired):"
     echo "  $0 keep-adb $TV" ;;
   esac

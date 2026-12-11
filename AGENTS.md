@@ -156,6 +156,29 @@ for computers they've paired, and it only comes back on a Wi-Fi network the TV t
 allow on this network**). Termux can't do this itself: on Android 14 the `settings` and `content`
 shell tools need permissions an app can't be granted.
 
+## Android phones
+
+The same script works on a phone (tested on a OnePlus with Android 15). Differences:
+
+- **Pairing:** phones usually only offer Wireless debugging. Use **Pair device with pairing
+  code** and have the user run `adb pair <phone-ip>:<pairing-port>` (they type the code), then
+  pass `<phone-ip>:<port>` from the Wireless debugging screen.
+- **Existing Termux:** many phones already have one. Check its signing key matches the GitHub
+  build before installing (`apksigner verify --print-certs` on the APK pulled with `adb pull`,
+  compared with the GitHub APK). If it matches, the install keeps all its data; the setup adds
+  OpenSSH, the key and the boot script, upgrades packages, and turns off SSH password login, so
+  tell the user. If it doesn't match, the user decides about `--replace-termux` (deletes its data).
+- **Always-on VPN:** ask first. On a phone it also stops any other VPN app from running, and
+  keeps Tailscale connected all the time.
+- **Screen lock:** the phone must stay unlocked while the script runs (Tailscale sign-in, the
+  permission page, typing into Termux). With the user's OK, raise the timeout for the run and put
+  it back afterwards: `adb shell settings get system screen_off_timeout`, then `settings put
+  system screen_off_timeout 1800000`, and restore the old value at the end.
+- **Tailscale sign-in** happens in the phone's browser; the user taps **Get Started → Log in**.
+- **"Display over other apps":** OnePlus / Oppo / Realme and Xiaomi don't let adb set it. The
+  script then opens that page on the phone and waits for the user to switch it on for Termux.
+- `keep-adb` isn't needed on a phone.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -170,6 +193,7 @@ shell tools need permissions an app can't be granted.
 | SSH works until a reboot, then nothing on 8022 | Termux:Boot never opened, battery optimization on, or "Display over other apps" off | Re-run `install` (it applies all three); check `adb shell dumpsys deviceidle whitelist` lists `com.termux` and `com.termux.boot` |
 | Tailscale isn't connected after a reboot | Not set as always-on VPN, or never signed in | `scripts/setup-tv.sh autostart <tv-ip>`; open Tailscale on the TV to check sign-in |
 | `Tailscale didn't connect within 15 minutes` | Sign-in not finished, or the VPN prompt on the TV not accepted | Finish on the TV, then run `install` again |
+| `SecurityException: uid 2000 does not have android.permission.MANAGE_APP_OPS_MODES` | The phone (OnePlus / Oppo / Realme, Xiaomi) blocks adb from changing app permissions | The script opens the page instead: switch **Display over other apps** on for Termux. OnePlus/Oppo: Developer options → **Disable permission monitoring** also lets adb do it |
 | `Cannot bind netlink socket` when running `ip addr` in Termux | Android doesn't let apps read network interfaces | Use `adb shell ip -4 -o addr` from the computer instead |
 
 ## Files
