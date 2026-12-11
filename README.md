@@ -28,16 +28,17 @@ Tailscale).
    ```
 
    Accept **Allow debugging?** and any **Play Protect** prompt on the TV.
-3. When Tailscale opens on the TV: **Get Started → Log in**, scan the QR code with your phone.
-4. Start Tailscale at boot, then check everything survives a reboot:
+3. **Tailscale comes first:** when it opens on the TV, sign in by scanning the QR code with your
+   phone (or enter the printed code under **Machines → Add device** in the admin console). The
+   script waits, sets Tailscale to connect at boot, then installs Termux and SSH.
+4. Check everything comes back after a reboot:
 
    ```bash
-   scripts/setup-tv.sh autostart <tv-ip>
    scripts/setup-tv.sh verify <tv-ip> --ssh-key ~/.ssh/<key>.pub --reboot
    ```
 
 5. Connect: `ssh -p 8022 -i ~/.ssh/<key> termux@<tailscale-ip>`. See
-   [AGENTS.md](AGENTS.md#6-ssh-alias-ask-before-editing-the-users-shell-config) for a shell alias
+   [AGENTS.md](AGENTS.md#4-ssh-alias-ask-before-editing-the-users-shell-config) for a shell alias
    and [troubleshooting](AGENTS.md#troubleshooting).
 
 APKs are downloaded from the official GitHub releases of Termux and Termux:Boot and from

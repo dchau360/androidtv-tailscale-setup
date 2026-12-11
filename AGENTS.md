@@ -53,40 +53,43 @@ order. Placeholders: `<tv-ip>` is the TV's LAN address, `<key>` an SSH key name,
 scripts/setup-tv.sh install <tv-ip> --ssh-key ~/.ssh/<key>.pub
 ```
 
-Add `--no-tailscale` for Termux + SSH only. What it does, in order:
+Add `--no-tailscale` for Termux + SSH only. Tell the user before starting that they'll need to
+sign in to Tailscale on the TV early on. What it does, in order:
 
 1. Connects over adb. The first time the TV asks **"Allow debugging?"**: the user chooses
    **Always allow from this computer** (the script waits up to 2 minutes).
 2. Reads the TV's CPU type and downloads the matching Termux build, Termux:Boot and the Tailscale
    APK into `apks/` (git-ignored), checking each checksum.
-3. Installs them. If it reports **Google Play Protect**, the user picks **Install anyway / Allow**
-   on the TV; the script retries.
-4. Grants Termux storage access and **Display over other apps**, and exempts Termux, Termux:Boot
-   and Tailscale from battery optimization (without it, Termux:Boot's boot job waits until
-   someone opens the app).
-5. Opens Termux:Boot once (it only gets the boot broadcast after one launch) and Termux once (it
+3. **Tailscale first:**
+   - Installs it (skipped if it's already installed and connected). If the script reports
+     **Google Play Protect**, the user picks **Install anyway / Allow** on the TV; it retries.
+   - Opens it and presses **Get Started → Log in** on the TV, then prints the admin-console code
+     and waits up to 15 minutes for the TV to connect. **Ask the user to sign in now**: scan the
+     QR code on the TV with a phone signed in to their tailnet, or enter the printed code under
+     **Machines → Add device** in the admin console, and accept the VPN prompt on the TV if one
+     appears. The script carries on by itself once the TV has a 100.x address.
+   - Sets Tailscale as the always-on VPN with lockdown off (`settings put secure
+     always_on_vpn_app com.tailscale.ipn`, `always_on_vpn_lockdown 0`), so it connects at boot,
+     and exempts it from battery optimization.
+4. Installs Termux and Termux:Boot (same Play Protect note).
+5. Grants Termux storage access and **Display over other apps**, and exempts Termux and
+   Termux:Boot from battery optimization (without it, Termux:Boot's boot job waits until someone
+   opens the app).
+6. Opens Termux:Boot once (it only gets the boot broadcast after one launch) and Termux once (it
    unpacks its base system), pushes `scripts/termux-ssh-setup.sh` and the public key, and types
    the setup command into Termux. That upgrades Termux, installs OpenSSH, authorises the key,
    turns off password login and writes `~/.termux/boot/start-sshd`. Takes a few minutes.
-6. Tests SSH on the LAN, then opens Tailscale on the TV.
+7. Tests SSH on the LAN.
 
-### 3. Tailscale sign-in (the user)
+If the sign-in times out, the script stops before Termux. Run `install` again once the user has
+signed in: every step is safe to repeat and Tailscale is skipped when already connected. To check
+the connection by hand: `adb -s <device> shell ip -4 -o addr` shows a `tun` interface with a
+100.x address.
 
-On the TV: **Get Started → Log in**. Ask the user to scan the QR code with a phone signed in to
-their tailnet, or enter the code shown under **Machines → Add device** in the admin console, and
-to accept the VPN prompt if one appears. Wait until they confirm. You can check from the computer:
-`adb -s <device> shell ip -4 -o addr` shows a `tun` interface with a 100.x address once connected.
+`scripts/setup-tv.sh autostart <tv-ip>` re-applies only the "Tailscale at boot" settings (for a
+TV where Tailscale was installed some other way).
 
-### 4. Start Tailscale at boot
-
-```bash
-scripts/setup-tv.sh autostart <tv-ip>
-```
-
-Sets Tailscale as the always-on VPN with lockdown off (`settings put secure always_on_vpn_app
-com.tailscale.ipn`, `always_on_vpn_lockdown 0`).
-
-### 5. Verify after a reboot (ask first)
+### 3. Verify after a reboot (ask first)
 
 ```bash
 scripts/setup-tv.sh verify <tv-ip> --ssh-key ~/.ssh/<key>.pub --reboot
@@ -99,7 +102,7 @@ says so. Find it with `tailscale status` on the computer instead (macOS app:
 `/Applications/Tailscale.app/Contents/MacOS/Tailscale status`) and test
 `ssh -p 8022 -i ~/.ssh/<key> termux@<tailscale-ip> uptime`.
 
-### 6. SSH alias (ask before editing the user's shell config)
+### 4. SSH alias (ask before editing the user's shell config)
 
 Add to `~/.zshrc` (or `~/.bashrc`), with the Tailscale IP (works with or without MagicDNS;
 `<tv-name>.<tailnet>.ts.net` also works when MagicDNS is on):
@@ -124,10 +127,11 @@ pattern (`no matches found`). Back up the file before editing, then `source ~/.z
 | `CANNOT LINK EXECUTABLE … cannot locate symbol` during setup | Fresh Termux has older libraries than new packages need | The setup upgrades first (`pkg upgrade`, `dpkg --configure -a`); run it again |
 | SSH works until a reboot, then nothing on 8022 | Termux:Boot never opened, battery optimization on, or "Display over other apps" off | Re-run `install` (it applies all three); check `adb shell dumpsys deviceidle whitelist` lists `com.termux` and `com.termux.boot` |
 | Tailscale isn't connected after a reboot | Not set as always-on VPN, or never signed in | `scripts/setup-tv.sh autostart <tv-ip>`; open Tailscale on the TV to check sign-in |
+| `Tailscale didn't connect within 15 minutes` | Sign-in not finished, or the VPN prompt on the TV not accepted | Finish on the TV, then run `install` again |
 | `Cannot bind netlink socket` when running `ip addr` in Termux | Android doesn't let apps read network interfaces | Use `adb shell ip -4 -o addr` from the computer instead |
 
 ## Files
 
-- `scripts/setup-tv.sh` — runs on the computer: `install`, `autostart`, `verify`.
+- `scripts/setup-tv.sh` — runs on the computer: `install` (Tailscale first, then Termux + SSH), `autostart`, `verify`.
 - `scripts/termux-ssh-setup.sh` — runs inside Termux on the TV (pushed by `install`).
 - `apks/` — download cache (git-ignored).

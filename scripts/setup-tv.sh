@@ -3,8 +3,10 @@
 # Termux with sshd started at boot by Termux:Boot. Runs on the computer, talks to the TV over adb.
 #
 #   scripts/setup-tv.sh install   <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--no-tailscale] [--replace-termux]
-#   scripts/setup-tv.sh autostart <tv-ip[:port]>      # after signing in to Tailscale on the TV
+#   scripts/setup-tv.sh autostart <tv-ip[:port]>      # re-apply "Tailscale at boot" on its own
 #   scripts/setup-tv.sh verify    <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--reboot]
+#
+# install does Tailscale first (install, sign-in, start at boot), then Termux + sshd.
 #
 # <tv-ip> alone tries port 5555 (Network debugging), then the Wireless debugging port the TV
 # advertises on the network (adb mdns).
@@ -161,6 +163,44 @@ com.termux.boot first. That DELETES anything stored in Termux on the TV."
   die "could not install $1"
 }
 
+# --- Tailscale ----------------------------------------------------------------------------------
+ts_connected() { A shell ip -4 -o addr 2>/dev/null | grep -qE 'tun[0-9]+ +inet 100\.'; }
+
+ts_autostart() {
+  # Always-on VPN without lockdown: connects at boot; other apps keep normal internet if it's down.
+  A shell settings put secure always_on_vpn_app $PKG_TS >/dev/null
+  A shell settings put secure always_on_vpn_lockdown 0 >/dev/null
+  A shell dumpsys deviceidle whitelist +$PKG_TS >/dev/null
+  echo "Tailscale is the always-on VPN (no lockdown): it connects at boot."
+}
+
+ts_signin() {  # waits (up to 15 min) for the user to sign in on the TV
+  if ts_connected; then echo "Tailscale is already signed in and connected."; return 0; fi
+  A shell am start -n $PKG_TS/.MainActivity >/dev/null
+  cat <<'EOF'
+Sign in to Tailscale on the TV now. The script presses Get Started / Log in for you; then either
+  - scan the QR code on the TV with a phone that is signed in to your tailnet, or
+  - enter the code printed below under Machines → Add device in the Tailscale admin console,
+and accept the VPN connection prompt on the TV if one appears. Waiting for it to connect…
+EOF
+  local i ui code shown=""
+  for i in $(seq 1 180); do
+    ts_connected && { echo "Tailscale is connected."; return 0; }
+    ui="$(ui_text)"
+    if grep -q 'text="Get Started"' <<<"$ui"; then
+      A shell input keyevent 23 >/dev/null
+    elif grep -q 'text="Log in"' <<<"$ui" && ! grep -q 'Scan this QR code' <<<"$ui"; then
+      A shell input keyevent 23 >/dev/null
+    fi
+    code="$(grep -oE 'text="[0-9a-z]{12,}"' <<<"$ui" | head -1 | cut -d'"' -f2 || true)"
+    if [ -n "$code" ] && [ "$code" != "$shown" ]; then echo "Admin-console code: $code"; shown="$code"; fi
+    [ $((i % 24)) -eq 0 ] && echo "…still waiting for the Tailscale sign-in on the TV"
+    sleep 5
+  done
+  die "Tailscale didn't connect within 15 minutes. Finish signing in on the TV, then run install again
+(it skips what's already done), or use --no-tailscale to set up only Termux + SSH."
+}
+
 # --- install ------------------------------------------------------------------------------------
 cmd_install() {
   [ -n "$SSH_KEY" ] || die "--ssh-key ~/.ssh/<key>.pub is required"
@@ -170,8 +210,15 @@ cmd_install() {
   say "Downloading APKs"
   download_all
 
-  say "Installing apps"
-  [ "$NO_TS" = 1 ] || install_apk "$PKG_TS" "$TS_APK"
+  if [ "$NO_TS" = 0 ]; then
+    say "Tailscale (first)"
+    has_pkg $PKG_TS && ts_connected || install_apk "$PKG_TS" "$TS_APK"
+    A shell dumpsys deviceidle whitelist +$PKG_TS >/dev/null
+    ts_signin
+    ts_autostart
+  fi
+
+  say "Installing Termux"
   # Termux before Termux:Boot (they share a user id and must come from the same source).
   install_apk "$PKG_TERMUX" "$TERMUX_APK"
   install_apk "$PKG_BOOT" "$BOOT_APK"
@@ -184,7 +231,6 @@ cmd_install() {
   # Battery-optimization exemption: keeps Termux:Boot out of the "never used" standby bucket after
   # every reboot (where its boot job would wait until someone opens it) and keeps sshd alive.
   for p in $PKG_TERMUX $PKG_BOOT; do A shell dumpsys deviceidle whitelist +$p >/dev/null; done
-  [ "$NO_TS" = 1 ] || A shell dumpsys deviceidle whitelist +$PKG_TS >/dev/null
   echo "storage, display over other apps, battery exemption: done"
 
   say "Pushing the SSH setup"
@@ -220,36 +266,16 @@ cmd_install() {
   ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
     "termux@$HOST" 'echo "SSH OK as $(whoami)"' 2>/dev/null || echo "WARNING: SSH test over the LAN failed" >&2
 
-  if [ "$NO_TS" = 0 ]; then
-    say "Tailscale sign-in (needs you)"
-    A shell am start -n $PKG_TS/.MainActivity >/dev/null
-    cat <<EOF
-On the TV, Tailscale is open: choose Get Started → Log in. Scan the QR code with a phone that is
-signed in to your tailnet (or enter the code under Machines → Add device in the admin console),
-and accept the VPN prompt on the TV if it appears. Then run:
-
-  $0 autostart $TV
-EOF
-  else
-    say "Done (no Tailscale). Check autostart with: $0 verify $TV --ssh-key $SSH_KEY --reboot"
-  fi
+  say "Done. Check that everything comes back after a reboot with:"
+  echo "  $0 verify $TV --ssh-key $SSH_KEY --reboot"
 }
 
 # --- autostart (Tailscale as always-on VPN) ------------------------------------------------------
 cmd_autostart() {
   connect
   has_pkg $PKG_TS || die "Tailscale is not installed on the TV"
-  # Without lockdown: other apps keep normal internet if Tailscale is down.
-  A shell settings put secure always_on_vpn_app $PKG_TS >/dev/null
-  A shell settings put secure always_on_vpn_lockdown 0 >/dev/null
-  A shell dumpsys deviceidle whitelist +$PKG_TS >/dev/null
-  echo "Tailscale is the always-on VPN (no lockdown); it will connect at boot."
-  if A shell ip -4 -o addr 2>/dev/null | grep -qE 'tun[0-9]+ +inet 100\.'; then
-    echo "Tailscale is connected now."
-  else
-    echo "Tailscale isn't connected yet: finish signing in on the TV and turn it on." >&2
-  fi
-  echo "Next: $0 verify $TV --ssh-key ~/.ssh/<key>.pub --reboot"
+  ts_autostart
+  ts_connected && echo "Tailscale is connected now." || echo "Tailscale isn't connected: open it on the TV and sign in." >&2
 }
 
 # --- verify ---------------------------------------------------------------------------------------
