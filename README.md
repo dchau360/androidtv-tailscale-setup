@@ -1,0 +1,44 @@
+# androidtv-tailscale-setup
+
+Make an Android TV / Google TV box reachable from anywhere:
+
+- **Tailscale**, connecting at boot as the TV's always-on VPN (other apps keep normal internet
+  if it's down).
+- **Termux + sshd** on port 8022 (key login only), started at boot by **Termux:Boot**.
+
+Tested on Chromecast with Google TV (Android 14, 32-bit) and NVIDIA Shield (Android 11, 64-bit).
+
+## With an AI agent
+
+Open this folder in Claude Code (or another agent) and say:
+
+> Read AGENTS.md and set up my TV at `<tv-ip>`.
+
+It runs the steps and tells you when to do something on the TV (accept prompts, sign in to
+Tailscale).
+
+## By hand
+
+1. On the TV: enable **Developer options**, then turn on **Network debugging** (or **Wireless
+   debugging** and pair once with `adb pair <tv-ip>:<pairing-port>`).
+2. On the computer (needs `adb`, `curl`, `python3`):
+
+   ```bash
+   scripts/setup-tv.sh install <tv-ip> --ssh-key ~/.ssh/<key>.pub   # add --no-tailscale to skip Tailscale
+   ```
+
+   Accept **Allow debugging?** and any **Play Protect** prompt on the TV.
+3. When Tailscale opens on the TV: **Get Started → Log in**, scan the QR code with your phone.
+4. Start Tailscale at boot, then check everything survives a reboot:
+
+   ```bash
+   scripts/setup-tv.sh autostart <tv-ip>
+   scripts/setup-tv.sh verify <tv-ip> --ssh-key ~/.ssh/<key>.pub --reboot
+   ```
+
+5. Connect: `ssh -p 8022 -i ~/.ssh/<key> termux@<tailscale-ip>`. See
+   [AGENTS.md](AGENTS.md#6-ssh-alias-ask-before-editing-the-users-shell-config) for a shell alias
+   and [troubleshooting](AGENTS.md#troubleshooting).
+
+APKs are downloaded from the official GitHub releases of Termux and Termux:Boot and from
+pkgs.tailscale.com, and checked against their published SHA-256 sums.

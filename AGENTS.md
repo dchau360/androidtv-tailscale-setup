@@ -1,0 +1,133 @@
+# Notes for AI agents: set up an Android TV box with Tailscale + Termux SSH
+
+The user wants an Android TV / Google TV box (Chromecast with Google TV, NVIDIA Shield, Fire TV,
+Mi Box…) reachable from anywhere:
+
+- **Tailscale** on the TV, connecting by itself at boot (always-on VPN, without lockdown).
+- **Termux** with **sshd** (port 8022, key login only) started at boot by **Termux:Boot**.
+
+Everything runs from the user's computer over adb with `scripts/setup-tv.sh`. Follow the steps in
+order. Placeholders: `<tv-ip>` is the TV's LAN address, `<key>` an SSH key name,
+`<tailscale-ip>` the TV's 100.x address, `<tv-alias>` a short name the user picks.
+
+## Rules
+
+- **Never print, log or commit secrets**: private keys, Tailscale auth keys, API keys.
+- **Keep the user's own values out of this repository**: LAN and Tailscale addresses, device and
+  tailnet names, e-mail addresses, key names. Docs and code use placeholders.
+- **Things only the user can do — ask, then wait:** accepting "Allow debugging?" on the TV,
+  accepting the Google Play Protect prompt, signing in to Tailscale (QR code or admin-console
+  code), accepting the VPN prompt. Show them a screenshot when it helps:
+  `adb -s <device> exec-out screencap -p > screen.png`.
+- **Ask before** uninstalling apps (`--replace-termux` deletes all data in Termux on the TV),
+  rebooting the TV (`verify --reboot`), or editing the user's shell config.
+- **Tailscale account changes** (ACLs, tags, removing devices) are the user's to make in the
+  admin console.
+- APKs come only from the official sources the script uses (GitHub releases of termux/termux-app
+  and termux/termux-boot, pkgs.tailscale.com), and the script checks their SHA-256 sums. Don't
+  substitute other mirrors.
+
+## Steps
+
+### 0. On the computer
+
+- `adb`: `brew install android-platform-tools` (macOS) or the distro's `android-tools` package.
+- `curl`, `python3`, `ssh`.
+- An SSH key for the TV. Ask whether to reuse one; otherwise make a dedicated one:
+  `ssh-keygen -t ed25519 -N "" -f ~/.ssh/<key>`.
+- Tailscale on the computer, signed in to the same tailnet, to use the Tailscale address later.
+
+### 1. On the TV (the user does this)
+
+1. **Settings → System → About → Android TV OS build** (on some boxes **Device Preferences →
+   About → Build**): press OK 7 times to enable Developer options.
+2. **Developer options → Network debugging** on (port 5555). Boxes without it have **Wireless
+   debugging** instead: turn it on, choose **Pair device with pairing code**, then on the computer
+   `adb pair <tv-ip>:<pairing-port>` and enter the code. The script finds the connection port by
+   itself (`adb mdns services`).
+3. Note the TV's IP address (**Settings → Network**).
+
+### 2. Install everything
+
+```bash
+scripts/setup-tv.sh install <tv-ip> --ssh-key ~/.ssh/<key>.pub
+```
+
+Add `--no-tailscale` for Termux + SSH only. What it does, in order:
+
+1. Connects over adb. The first time the TV asks **"Allow debugging?"**: the user chooses
+   **Always allow from this computer** (the script waits up to 2 minutes).
+2. Reads the TV's CPU type and downloads the matching Termux build, Termux:Boot and the Tailscale
+   APK into `apks/` (git-ignored), checking each checksum.
+3. Installs them. If it reports **Google Play Protect**, the user picks **Install anyway / Allow**
+   on the TV; the script retries.
+4. Grants Termux storage access and **Display over other apps**, and exempts Termux, Termux:Boot
+   and Tailscale from battery optimization (without it, Termux:Boot's boot job waits until
+   someone opens the app).
+5. Opens Termux:Boot once (it only gets the boot broadcast after one launch) and Termux once (it
+   unpacks its base system), pushes `scripts/termux-ssh-setup.sh` and the public key, and types
+   the setup command into Termux. That upgrades Termux, installs OpenSSH, authorises the key,
+   turns off password login and writes `~/.termux/boot/start-sshd`. Takes a few minutes.
+6. Tests SSH on the LAN, then opens Tailscale on the TV.
+
+### 3. Tailscale sign-in (the user)
+
+On the TV: **Get Started → Log in**. Ask the user to scan the QR code with a phone signed in to
+their tailnet, or enter the code shown under **Machines → Add device** in the admin console, and
+to accept the VPN prompt if one appears. Wait until they confirm. You can check from the computer:
+`adb -s <device> shell ip -4 -o addr` shows a `tun` interface with a 100.x address once connected.
+
+### 4. Start Tailscale at boot
+
+```bash
+scripts/setup-tv.sh autostart <tv-ip>
+```
+
+Sets Tailscale as the always-on VPN with lockdown off (`settings put secure always_on_vpn_app
+com.tailscale.ipn`, `always_on_vpn_lockdown 0`).
+
+### 5. Verify after a reboot (ask first)
+
+```bash
+scripts/setup-tv.sh verify <tv-ip> --ssh-key ~/.ssh/<key>.pub --reboot
+```
+
+Reboots the TV, waits for sshd on the LAN, then reads the TV's Tailscale address over adb and
+logs in through it. **Network debugging on port 5555 is turned off by every reboot** on many
+boxes, and Wireless debugging may be too: then the script can't read the Tailscale address and
+says so. Find it with `tailscale status` on the computer instead (macOS app:
+`/Applications/Tailscale.app/Contents/MacOS/Tailscale status`) and test
+`ssh -p 8022 -i ~/.ssh/<key> termux@<tailscale-ip> uptime`.
+
+### 6. SSH alias (ask before editing the user's shell config)
+
+Add to `~/.zshrc` (or `~/.bashrc`), with the Tailscale IP (works with or without MagicDNS;
+`<tv-name>.<tailnet>.ts.net` also works when MagicDNS is on):
+
+```bash
+alias <tv-alias>='ssh -p 8022 -i ~/.ssh/<key> -o IdentitiesOnly=yes termux@<tailscale-ip>'
+```
+
+If an option contains square brackets, such as `-o "HostKeyAlias=[<lan-ip>]:8022"` to reuse a
+host key first saved under the LAN address, quote it: zsh otherwise treats the brackets as a file
+pattern (`no matches found`). Back up the file before editing, then `source ~/.zshrc`.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `can't reach <tv-ip> over adb` / `Connection refused` | Network debugging is off (reboots turn it off), or the box uses Wireless debugging | Turn it on again on the TV; for Wireless debugging pair once with `adb pair` |
+| `failed to authenticate` / `unauthorized` | "Allow debugging?" not accepted | Accept it on the TV with **Always allow**; disconnecting and reconnecting brings it back |
+| `INSTALL_FAILED_VERIFICATION_FAILURE` | Google Play Protect is checking the sideloaded app | Accept **Install anyway / Allow** on the TV; the script retries |
+| `INSTALL_FAILED_UPDATE_INCOMPATIBLE` or `SHARED_USER_INCOMPATIBLE` | A Termux or Termux:Boot from the Play Store / F-Droid is already installed; the two apps share a user id and must come from the same source | With the user's OK (it deletes Termux's data), re-run with `--replace-termux` |
+| adb says `device offline` partway through | Wireless debugging dropped the connection (the port can change) | The script reconnects by itself; otherwise just run it again |
+| `CANNOT LINK EXECUTABLE … cannot locate symbol` during setup | Fresh Termux has older libraries than new packages need | The setup upgrades first (`pkg upgrade`, `dpkg --configure -a`); run it again |
+| SSH works until a reboot, then nothing on 8022 | Termux:Boot never opened, battery optimization on, or "Display over other apps" off | Re-run `install` (it applies all three); check `adb shell dumpsys deviceidle whitelist` lists `com.termux` and `com.termux.boot` |
+| Tailscale isn't connected after a reboot | Not set as always-on VPN, or never signed in | `scripts/setup-tv.sh autostart <tv-ip>`; open Tailscale on the TV to check sign-in |
+| `Cannot bind netlink socket` when running `ip addr` in Termux | Android doesn't let apps read network interfaces | Use `adb shell ip -4 -o addr` from the computer instead |
+
+## Files
+
+- `scripts/setup-tv.sh` — runs on the computer: `install`, `autostart`, `verify`.
+- `scripts/termux-ssh-setup.sh` — runs inside Termux on the TV (pushed by `install`).
+- `apks/` — download cache (git-ignored).

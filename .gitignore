@@ -1,0 +1,4 @@
+apks/
+*.apk
+*.part
+.DS_Store

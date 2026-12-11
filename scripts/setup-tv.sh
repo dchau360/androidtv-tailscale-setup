@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Set up an Android TV / Google TV box for remote access: Tailscale (always-on VPN at boot) and
+# Termux with sshd started at boot by Termux:Boot. Runs on the computer, talks to the TV over adb.
+#
+#   scripts/setup-tv.sh install   <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--no-tailscale] [--replace-termux]
+#   scripts/setup-tv.sh autostart <tv-ip[:port]>      # after signing in to Tailscale on the TV
+#   scripts/setup-tv.sh verify    <tv-ip[:port]> --ssh-key ~/.ssh/<key>.pub [--reboot]
+#
+# <tv-ip> alone tries port 5555 (Network debugging), then the Wireless debugging port the TV
+# advertises on the network (adb mdns).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+CACHE="$HERE/apks"
+PKG_TERMUX=com.termux
+PKG_BOOT=com.termux.boot
+PKG_TS=com.tailscale.ipn
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+say() { printf '\n== %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+CMD="${1:-}"; [ -n "$CMD" ] || usage; shift
+TV=""; SSH_KEY=""; NO_TS=0; REPLACE=0; REBOOT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ssh-key) [ $# -ge 2 ] || usage; SSH_KEY="$2"; shift ;;
+    --ssh-key=*) SSH_KEY="${1#--ssh-key=}" ;;
+    --no-tailscale) NO_TS=1 ;;
+    --replace-termux) REPLACE=1 ;;
+    --reboot) REBOOT=1 ;;
+    -h|--help) usage ;;
+    -*) die "unknown option $1" ;;
+    *) [ -z "$TV" ] || usage; TV="$1" ;;
+  esac
+  shift
+done
+[ -n "$TV" ] || usage
+HOST="${TV%%:*}"
+SSH_PRIV="${SSH_KEY%.pub}"
+
+need() { command -v "$1" >/dev/null || die "$1 not found. $2"; }
+need adb "Install it: brew install android-platform-tools"
+need curl "Install curl."
+need python3 "Install Python 3."
+SHA256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
+# --- adb connection ------------------------------------------------------------------------------
+DEV=""
+state() { adb devices | awk -v d="$1" '$1==d {print $2}'; }
+mdns_port() { adb mdns services 2>/dev/null | awk -v h="$HOST" '$0 ~ h":" && /_adb-tls-connect/ {print $NF}' | tail -1; }
+
+try_connect() {  # $1 = host:port; waits for the "Allow debugging?" prompt to be accepted
+  local d="$1" i
+  adb connect "$d" >/dev/null 2>&1 || true
+  [ "$(state "$d")" = device ] && { DEV="$d"; return 0; }
+  if [ "$(state "$d")" = unauthorized ]; then
+    echo "On the TV: accept \"Allow debugging?\" and choose Always allow from this computer." >&2
+    for i in $(seq 1 24); do
+      sleep 5
+      [ "$(state "$d")" = device ] && { DEV="$d"; return 0; }
+      [ $((i % 4)) -eq 0 ] && { adb disconnect "$d" >/dev/null 2>&1 || true; adb connect "$d" >/dev/null 2>&1 || true; }
+    done
+  fi
+  return 1
+}
+
+connect() {
+  local p
+  if [[ "$TV" == *:* ]]; then try_connect "$TV" && { echo "adb: connected to $DEV"; return; }
+  else
+    try_connect "$HOST:5555" && { echo "adb: connected to $DEV"; return; }
+    p="$(mdns_port)"
+    [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV (wireless debugging)"; return; }
+  fi
+  adb kill-server >/dev/null 2>&1 || true; adb start-server >/dev/null 2>&1 || true
+  p="$(mdns_port)"; [ -n "$p" ] && try_connect "$p" && { echo "adb: connected to $DEV"; return; }
+  die "can't reach $TV over adb. On the TV turn on Developer options → Network debugging (or
+Wireless debugging; pair once with: adb pair $HOST:<pairing-port>) and keep it on this network."
+}
+
+# Wireless debugging drops the connection now and then (and may change port): reconnect.
+A() {
+  local out rc
+  out="$(adb -s "$DEV" "$@" 2>&1)" && rc=0 || rc=$?
+  if [ $rc -ne 0 ] && grep -qE "device offline|not found|closed|no devices" <<<"$out"; then
+    echo "adb: connection dropped, reconnecting…" >&2
+    adb disconnect "$DEV" >/dev/null 2>&1 || true
+    sleep 3; connect >&2
+    out="$(adb -s "$DEV" "$@" 2>&1)" && rc=0 || rc=$?
+  fi
+  [ -z "$out" ] || printf '%s\n' "$out"; return $rc
+}
+has_pkg() { A shell pm list packages | tr -d '\r' | grep -qx "package:$1"; }
+ui_text() { A shell 'uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; cat /sdcard/ui.xml; rm -f /sdcard/ui.xml' 2>/dev/null || true; }
+
+# --- downloads (official sources, checksum-verified) ---------------------------------------------
+gh_asset_url() {  # repo regex -> first matching browser_download_url of the latest release
+  curl -fsSL "https://api.github.com/repos/$1/releases/latest" |
+    python3 -c 'import json,re,sys; r=json.load(sys.stdin); print(next(a["browser_download_url"] for a in r["assets"] if re.search(sys.argv[1], a["name"])))' "$2"
+}
+urlname() { python3 -c 'import sys,urllib.parse,posixpath; print(urllib.parse.unquote(posixpath.basename(sys.argv[1])))' "$1"; }
+fetch() {  # url file (kept in apks/ so re-runs don't download again)
+  [ -s "$2" ] && return 0
+  curl -fsSL -o "$2.part" "$1" && mv "$2.part" "$2"
+}
+verify_sum() {  # file sumsfile
+  local want; want="$(grep -F "$(basename "$1")" "$2" | awk '{print $1}' | head -1 || true)"
+  [ -z "$want" ] && want="$(awk '{print $1}' "$2" | head -1)"
+  [ "$(SHA256 "$1" | awk '{print $1}')" = "$want" ] || { rm -f "$1"; die "checksum mismatch for $(basename "$1")"; }
+  echo "checksum OK: $(basename "$1")"
+}
+
+download_all() {
+  mkdir -p "$CACHE"
+  local abi u s
+  abi="$(A shell getprop ro.product.cpu.abilist | tr -d '\r' | cut -d, -f1)"
+  case "$abi" in arm64-v8a|armeabi-v7a|x86_64|x86) ;; *) die "unexpected CPU type '$abi'";; esac
+  echo "TV CPU: $abi (Android $(A shell getprop ro.build.version.release | tr -d '\r'))"
+
+  u="$(gh_asset_url termux/termux-app "github-debug_${abi}\\.apk$")"
+  s="$(gh_asset_url termux/termux-app 'github-debug_sha256sums$')"
+  TERMUX_APK="$CACHE/$(urlname "$u")"; fetch "$u" "$TERMUX_APK"; fetch "$s" "$CACHE/termux-app.sha256sums"
+  verify_sum "$TERMUX_APK" "$CACHE/termux-app.sha256sums"
+
+  u="$(gh_asset_url termux/termux-boot 'github.*\.apk$')"
+  s="$(gh_asset_url termux/termux-boot 'checksums-sha256\.txt$')"
+  BOOT_APK="$CACHE/$(urlname "$u")"; fetch "$u" "$BOOT_APK"; fetch "$s" "$CACHE/termux-boot.sha256"
+  verify_sum "$BOOT_APK" "$CACHE/termux-boot.sha256"
+
+  if [ "$NO_TS" = 0 ]; then
+    local name
+    name="$(curl -fsSL https://pkgs.tailscale.com/stable/ | grep -oE 'tailscale-android-universal-[0-9.]+\.apk' | sort -uV | tail -1)"
+    [ -n "$name" ] || die "couldn't find the Tailscale APK on pkgs.tailscale.com"
+    TS_APK="$CACHE/$name"
+    fetch "https://pkgs.tailscale.com/stable/$name" "$TS_APK"
+    curl -fsSL -o "$TS_APK.sha256" "https://pkgs.tailscale.com/stable/$name.sha256"
+    verify_sum "$TS_APK" "$TS_APK.sha256"
+  fi
+}
+
+install_apk() {  # pkg apk
+  local out i
+  for i in 1 2 3 4; do
+    out="$(A install -r "$2" 2>&1)" || true
+    grep -q '^Success' <<<"$out" && { echo "installed $1"; return 0; }
+    if grep -qE 'UPDATE_INCOMPATIBLE|SHARED_USER_INCOMPATIBLE' <<<"$out"; then
+      [ "$REPLACE" = 1 ] || die "a Termux app from another source (Play Store / F-Droid) is on the TV, and it
+can't be mixed with the GitHub builds. Re-run with --replace-termux to uninstall com.termux and
+com.termux.boot first. That DELETES anything stored in Termux on the TV."
+      A uninstall "$PKG_BOOT" >/dev/null 2>&1 || true
+      A uninstall "$PKG_TERMUX" >/dev/null 2>&1 || true
+      continue
+    fi
+    if grep -q 'VERIFICATION_FAILURE' <<<"$out"; then
+      echo "Google Play Protect is checking $1: on the TV choose Install anyway / Allow. Retrying in 15 s…" >&2
+      sleep 15; continue
+    fi
+    echo "$out" >&2; sleep 3
+  done
+  die "could not install $1"
+}
+
+# --- install ------------------------------------------------------------------------------------
+cmd_install() {
+  [ -n "$SSH_KEY" ] || die "--ssh-key ~/.ssh/<key>.pub is required"
+  [ -f "$SSH_KEY" ] || die "SSH key not found: $SSH_KEY"
+  case "$(head -c 4 "$SSH_KEY")" in ssh-|ecds) ;; *) die "$SSH_KEY is not a public key (.pub)";; esac
+  connect
+  say "Downloading APKs"
+  download_all
+
+  say "Installing apps"
+  [ "$NO_TS" = 1 ] || install_apk "$PKG_TS" "$TS_APK"
+  # Termux before Termux:Boot (they share a user id and must come from the same source).
+  install_apk "$PKG_TERMUX" "$TERMUX_APK"
+  install_apk "$PKG_BOOT" "$BOOT_APK"
+
+  say "Android settings for Termux"
+  A shell pm grant $PKG_TERMUX android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true
+  A shell pm grant $PKG_TERMUX android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true
+  # Android 10+ won't let Termux start from the background (boot) without "Display over other apps".
+  A shell appops set $PKG_TERMUX SYSTEM_ALERT_WINDOW allow
+  # Battery-optimization exemption: keeps Termux:Boot out of the "never used" standby bucket after
+  # every reboot (where its boot job would wait until someone opens it) and keeps sshd alive.
+  for p in $PKG_TERMUX $PKG_BOOT; do A shell dumpsys deviceidle whitelist +$p >/dev/null; done
+  [ "$NO_TS" = 1 ] || A shell dumpsys deviceidle whitelist +$PKG_TS >/dev/null
+  echo "storage, display over other apps, battery exemption: done"
+
+  say "Pushing the SSH setup"
+  local stage; stage="$(mktemp -d)"; mkdir -p "$stage/termux-ssh"
+  cp "$HERE/scripts/termux-ssh-setup.sh" "$stage/termux-ssh/setup.sh"
+  cp "$SSH_KEY" "$stage/termux-ssh/authorized_key.pub"
+  A shell rm -rf /sdcard/Download/termux-ssh /sdcard/Download/termux-ssh.log >/dev/null
+  A push "$stage/termux-ssh" /sdcard/Download/ >/dev/null
+  rm -rf "$stage"
+
+  say "First launch of Termux:Boot and Termux"
+  # Termux:Boot only receives the boot broadcast after it has been opened once.
+  A shell am start -n $PKG_BOOT/.BootActivity >/dev/null; sleep 3
+  A shell am start -n $PKG_TERMUX/.app.TermuxActivity >/dev/null
+  local i
+  for i in $(seq 1 60); do ui_text | grep -q 'termux.dev' && break; sleep 3; done
+  sleep 2
+
+  say "Running the SSH setup inside Termux (a few minutes)"
+  A shell am start -n $PKG_TERMUX/.app.TermuxActivity >/dev/null
+  sleep 1
+  A shell input text "'bash /sdcard/Download/termux-ssh/setup.sh 2>&1 | tee /sdcard/Download/termux-ssh.log'" >/dev/null
+  A shell input keyevent 66 >/dev/null
+  for i in $(seq 1 180); do
+    A shell cat /sdcard/Download/termux-ssh.log 2>/dev/null | grep -qE 'SSH-SETUP-DONE|^E: ' && break
+    sleep 5
+  done
+  local log; log="$(A shell cat /sdcard/Download/termux-ssh.log 2>/dev/null || true)"
+  A shell rm -f /sdcard/Download/termux-ssh.log >/dev/null 2>&1 || true
+  grep -q 'SSH-SETUP-DONE' <<<"$log" || { tail -20 <<<"$log" >&2; die "Termux setup did not finish; see the log above (it is also on the TV screen)."; }
+  echo "sshd is running on port 8022"
+
+  ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 \
+    "termux@$HOST" 'echo "SSH OK as $(whoami)"' 2>/dev/null || echo "WARNING: SSH test over the LAN failed" >&2
+
+  if [ "$NO_TS" = 0 ]; then
+    say "Tailscale sign-in (needs you)"
+    A shell am start -n $PKG_TS/.MainActivity >/dev/null
+    cat <<EOF
+On the TV, Tailscale is open: choose Get Started → Log in. Scan the QR code with a phone that is
+signed in to your tailnet (or enter the code under Machines → Add device in the admin console),
+and accept the VPN prompt on the TV if it appears. Then run:
+
+  $0 autostart $TV
+EOF
+  else
+    say "Done (no Tailscale). Check autostart with: $0 verify $TV --ssh-key $SSH_KEY --reboot"
+  fi
+}
+
+# --- autostart (Tailscale as always-on VPN) ------------------------------------------------------
+cmd_autostart() {
+  connect
+  has_pkg $PKG_TS || die "Tailscale is not installed on the TV"
+  # Without lockdown: other apps keep normal internet if Tailscale is down.
+  A shell settings put secure always_on_vpn_app $PKG_TS >/dev/null
+  A shell settings put secure always_on_vpn_lockdown 0 >/dev/null
+  A shell dumpsys deviceidle whitelist +$PKG_TS >/dev/null
+  echo "Tailscale is the always-on VPN (no lockdown); it will connect at boot."
+  if A shell ip -4 -o addr 2>/dev/null | grep -qE 'tun[0-9]+ +inet 100\.'; then
+    echo "Tailscale is connected now."
+  else
+    echo "Tailscale isn't connected yet: finish signing in on the TV and turn it on." >&2
+  fi
+  echo "Next: $0 verify $TV --ssh-key ~/.ssh/<key>.pub --reboot"
+}
+
+# --- verify ---------------------------------------------------------------------------------------
+
+cmd_verify() {
+  [ -n "$SSH_KEY" ] || die "--ssh-key ~/.ssh/<key>.pub is required"
+  local i
+  if [ "$REBOOT" = 1 ]; then
+    connect
+    say "Rebooting the TV"
+    A reboot >/dev/null 2>&1 || true
+    sleep 20
+  fi
+  say "Waiting for SSH on $HOST:8022"
+  for i in $(seq 1 60); do
+    ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 \
+      -o BatchMode=yes "termux@$HOST" true 2>/dev/null && break
+    sleep 5
+  done
+  ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "termux@$HOST" \
+    'echo "LAN SSH OK — up $(uptime | sed "s/.*up *//; s/,.*//")"' || die "SSH over the LAN failed"
+
+  # Termux can't read network interfaces; adb can. ADB may be off after a reboot (Network
+  # debugging on port 5555 resets), so this step is best-effort.
+  local ip=""
+  if [ -n "$DEV" ] || (connect >/dev/null 2>&1); then
+    [ -n "$DEV" ] || connect >/dev/null 2>&1
+    has_pkg $PKG_TS || { echo "(Tailscale isn't installed on the TV: skipping the Tailscale check)"; return; }
+    for i in $(seq 1 24); do
+      ip="$(A shell ip -4 -o addr 2>/dev/null | awk '$2 ~ /^tun/ && $4 ~ /^100\./ {sub(/\/.*/,"",$4); print $4; exit}')"
+      [ -n "$ip" ] && break; sleep 5
+    done
+  fi
+  if [ -z "$ip" ]; then
+    echo "Couldn't read the TV's Tailscale address over adb (Network debugging is off after a reboot,"
+    echo "or Tailscale isn't up). Find it with 'tailscale status' and test:"
+    echo "  ssh -p 8022 -i $SSH_PRIV termux@<tailscale-ip> uptime"
+    return
+  fi
+  for i in $(seq 1 24); do
+    ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes \
+      -o ConnectTimeout=5 "termux@$ip" true 2>/dev/null && break
+    sleep 5
+  done
+  ssh -p 8022 -i "$SSH_PRIV" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10 "termux@$ip" \
+    'echo "Tailscale SSH OK"' || die "SSH over Tailscale failed"
+  echo "Tailscale address: $ip   (alias suggestion below)"
+  echo "  alias <tv-alias>='ssh -p 8022 -i $SSH_PRIV -o IdentitiesOnly=yes termux@$ip'"
+}
+
+case "$CMD" in
+  install) cmd_install ;;
+  autostart) cmd_autostart ;;
+  verify) cmd_verify ;;
+  *) usage ;;
+esac
