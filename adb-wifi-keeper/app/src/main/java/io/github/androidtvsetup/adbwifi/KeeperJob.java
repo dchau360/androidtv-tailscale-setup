@@ -21,7 +21,7 @@ public class KeeperJob extends JobService {
     static final String KEY = "adb_wifi_enabled";
     private static final int JOB_ID = 4201;
     private static final int ATTEMPTS = 24;          // 24 × 5 s = 2 minutes per run
-    private static final long SETTLE_MS = 4000;
+    private static final long SETTLE_MS = 10_000;  // Android can take several seconds to apply it
 
     private volatile Thread worker;
 
@@ -51,7 +51,7 @@ public class KeeperJob extends JobService {
         }
         try { Thread.sleep(SETTLE_MS); } catch (InterruptedException ignored) { }
         boolean on = isOn(ctx);
-        Log.i(TAG, on ? "wireless debugging is on" : "wireless debugging was switched off again; will retry");
+        Log.i(TAG, on ? "wireless debugging is on" : "wireless debugging not on yet (Wi-Fi connecting, or waiting for \"Allow on this network\"); will retry");
         return on;
     }
 

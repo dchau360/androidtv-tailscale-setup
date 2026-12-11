@@ -177,6 +177,16 @@ The same script works on a phone (tested on a OnePlus with Android 15). Differen
 - **Tailscale sign-in** happens in the phone's browser; the user taps **Get Started → Log in**.
 - **"Display over other apps":** OnePlus / Oppo / Realme and Xiaomi don't let adb set it. The
   script then opens that page on the phone and waits for the user to switch it on for Termux.
+- **After a reboot nothing starts until the phone is unlocked once** (Android starts no apps
+  before the first unlock). On a OnePlus, after unlocking, Tailscale came back in under a minute;
+  sshd and Wireless debugging took about 5 minutes (OnePlus delays apps that start at boot).
+- **OnePlus battery manager:** without it, Android showed *"Always-on VPN couldn't connect"* at
+  boot. On each app (Tailscale, Termux, Termux:Boot, ADB Wi-Fi Keeper): Settings → Apps → App
+  management → the app → Battery usage → **Allow background activity** (and **Allow auto launch**
+  if the phone has it; search Settings for "auto launch").
+- **Wireless debugging on a network:** the first time `keep-adb` turns it on after a reboot,
+  Android asks to allow it on the current Wi-Fi. Tick **Always allow on this network**, or it
+  asks after every reboot and stays off until answered.
 - `keep-adb` works on a phone too (it only brings adb back on Wi-Fi networks the phone trusts). On
   OnePlus / Oppo / Realme the permission grant needs Developer options → **Disable permission
   monitoring** (Xiaomi: **USB debugging (Security settings)**) turned on first; it can be turned
